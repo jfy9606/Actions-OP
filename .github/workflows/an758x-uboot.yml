@@ -12,7 +12,7 @@
 # (no OpenWrt build system dependency).
 #
 # Extended for AN7581 + AN7583 multi-board builds with FIP auto-merge:
-#   - w1700k / nokia-xg-040g-md                      (AN7581 SoC)
+#   - w1700k / nokia-xg-040g-md / an4475-g2          (AN7581 SoC)
 #   - xg040mf                                        (AN7583 SoC)
 # w1700k uses chainloader/build-uboot-image.sh to package its image;
 # the other boards ship u-boot.bin / u-boot.img directly as the release
@@ -28,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       MODEL:
-        description: 'Model selection (w1700k, nokia-xg-040g-md, xg040mf, or all)'
+        description: 'Model selection (w1700k, nokia-xg-040g-md, an4475-g2, xg040mf, or all)'
         required: true
         default: 'all'
         type: choice
@@ -36,6 +36,7 @@ on:
           - all
           - w1700k
           - nokia-xg-040g-md
+          - an4475-g2
           - xg040mf
       REPO_URL:
         description: 'Source repository'
@@ -79,6 +80,13 @@ jobs:
           - model: nokia-xg-040g-md
             defconfig: an7581_nokia_xg-040g-md_defconfig
             artifact_name: u-boot-nokia-xg-040g-md.bin
+            needs_slot: false
+            needs_chainloader: false
+            needs_fip: true
+            webui_pages: 26
+          - model: an4475-g2
+            defconfig: an7581_fiberhome_an4475-g2_defconfig
+            artifact_name: u-boot-an4475-g2.bin
             needs_slot: false
             needs_chainloader: false
             needs_fip: true
@@ -278,13 +286,27 @@ jobs:
         python3 lib/lwip/httpd/tools/check_page_params.py lib/lwip/httpd/htdocs || true
         python3 lib/lwip/httpd/tools/check_page_json.py lib/lwip/httpd/htdocs || true
 
-    - name: FIP merge for ${{ matrix.model }}
-      id: fip
-      if: steps.compile.outputs.status == 'success' && matrix.needs_fip == true && !cancelled()
-      continue-on-error: true
+    - name: Check BL31 model mapping
+      if: steps.compile.outputs.status == 'success' && matrix.model == 'w1700k' && !cancelled()
       run: |
         set -euo pipefail
         cd u-boot
+        bash test/bl31/bl31-fetch-test.sh
+
+    - name: FIP merge for ${{ matrix.model }}
+      id: fip
+      if: steps.compile.outputs.status == 'success' && matrix.needs_fip == true && !cancelled()
+      run: |
+        set -euo pipefail
+        cd u-boot
+
+        # The BL33 window is an address range, not a size. bl31-fetch.sh
+        # evaluates BL33_LIMIT - BL33_BASE from the prepared TF-A headers and
+        # writes the result to $BL31_OUT.layout. The layout check also rejects
+        # overlap with BL2, BL31, BL32 and the shared-memory reserve.
+        UBOOT_BIN="$GITHUB_WORKSPACE/output/${{ matrix.artifact_name }}"
+        UBOOT_SIZE="$(wc -c < "$UBOOT_BIN")"
+        echo "U-Boot source image: $UBOOT_SIZE bytes"
 
         echo "=== Installing fiptool ==="
         # Build fiptool from TF-A source (lightweight, no full TF-A build needed)
@@ -295,22 +317,119 @@ jobs:
         sudo cp "$FIP_TMP/tfa/tools/fiptool/fiptool" /usr/local/bin/fiptool
         rm -rf "$FIP_TMP"
 
-        echo "=== Fetching BL31 for ${{ matrix.model }} ==="
+        echo "=== Building BL31 for ${{ matrix.model }} ==="
         BL31_OUT="/tmp/bl31-${{ matrix.model }}.bin"
-        BL31_SOURCE="$(scripts/bl31-fetch.sh "${{ matrix.model }}" "$BL31_OUT" 2>&1)" || true
+        BL31_SOURCE="$(scripts/bl31-fetch.sh "${{ matrix.model }}" "$BL31_OUT")"
         echo "BL31 source: $BL31_SOURCE"
+        [ -s "$BL31_OUT" ] || {
+          echo "::error::${{ matrix.model }}: BL31 acquisition produced no binary"
+          exit 1
+        }
+        BL31_SIZE="$(wc -c < "$BL31_OUT")"
+        BL31_SHA256="$(sha256sum "$BL31_OUT" | cut -d' ' -f1)"
+        echo "BL31: $BL31_SIZE bytes, sha256 $BL31_SHA256"
+        echo "BL31_SOURCE=$BL31_SOURCE" >> "$GITHUB_ENV"
+        echo "BL31_SIZE=$BL31_SIZE" >> "$GITHUB_ENV"
+        echo "BL31_SHA256=$BL31_SHA256" >> "$GITHUB_ENV"
 
-        if [ ! -s "$BL31_OUT" ]; then
-          echo "Warning: BL31 acquisition failed for ${{ matrix.model }}, skipping FIP merge"
-          echo "status=skipped" >> "$GITHUB_OUTPUT"
-          exit 0
+        echo "=== Checking BL33 layout ==="
+        BL33_LAYOUT="$BL31_OUT.layout"
+        [ -s "$BL33_LAYOUT" ] || {
+          echo "::error::${{ matrix.model }}: BL31 helper did not write $BL33_LAYOUT"
+          exit 1
+        }
+        BL33_BASE="$(sed -n 's/^BL33_BASE=//p' "$BL33_LAYOUT")"
+        BL33_LIMIT="$(sed -n 's/^BL33_LIMIT=//p' "$BL33_LAYOUT")"
+        BL33_MAX_SIZE="$(sed -n 's/^BL33_MAX_SIZE=//p' "$BL33_LAYOUT")"
+        [ -n "$BL33_BASE" ] && [ -n "$BL33_LIMIT" ] && [ -n "$BL33_MAX_SIZE" ] || {
+          echo "::error::${{ matrix.model }}: incomplete BL33 layout"
+          cat "$BL33_LAYOUT"
+          exit 1
+        }
+        echo "BL33 layout: base=$BL33_BASE limit=$BL33_LIMIT max_size=$BL33_MAX_SIZE"
+        if [ "$UBOOT_SIZE" -gt $((BL33_MAX_SIZE)) ]; then
+          echo "::error::${{ matrix.model }}: u-boot.bin is $UBOOT_SIZE bytes, exceeds the BL33 window by $((UBOOT_SIZE - BL33_MAX_SIZE))"
+          exit 1
         fi
+        BL33_END=$((BL33_BASE + UBOOT_SIZE))
+        if [ "$BL33_END" -gt $((BL33_LIMIT)) ]; then
+          echo "::error::${{ matrix.model }}: BL33 end 0x$(printf '%x' $BL33_END) exceeds limit $BL33_LIMIT"
+          exit 1
+        fi
+        echo "BL33 end: 0x$(printf '%x' $BL33_END) (limit $BL33_LIMIT)"
+        echo "BL33_BASE=$BL33_BASE" >> "$GITHUB_ENV"
+        echo "BL33_LIMIT=$BL33_LIMIT" >> "$GITHUB_ENV"
+        echo "BL33_MAX_SIZE=$BL33_MAX_SIZE" >> "$GITHUB_ENV"
+        echo "UBOOT_SIZE=$UBOOT_SIZE" >> "$GITHUB_ENV"
 
         echo "=== Merging FIP (BL31 + U-Boot) ==="
-        UBOOT_BIN="$GITHUB_WORKSPACE/output/${{ matrix.artifact_name }}"
         FIP_OUT="$GITHUB_WORKSPACE/output/${{ matrix.model }}-bl31-uboot.fip"
         scripts/fip-merge.sh "$BL31_OUT" "$UBOOT_BIN" "$FIP_OUT"
         echo "FIP created: $FIP_OUT ($(wc -c < "$FIP_OUT") bytes)"
+
+        echo "=== Checking FIP contents ==="
+        fiptool info "$FIP_OUT" | tee /tmp/fip-info.txt
+        grep -q 'soc-fw' /tmp/fip-info.txt || {
+          echo "::error::${{ matrix.model }}: FIP has no soc-fw entry"
+          exit 1
+        }
+        grep -q 'nt-fw' /tmp/fip-info.txt || {
+          echo "::error::${{ matrix.model }}: FIP has no nt-fw entry"
+          exit 1
+        }
+        FIP_SIZE="$(wc -c < "$FIP_OUT")"
+        FIP_SHA256="$(sha256sum "$FIP_OUT" | cut -d' ' -f1)"
+        echo "FIP: $FIP_SIZE bytes, sha256 $FIP_SHA256"
+        echo "FIP_SIZE=$FIP_SIZE" >> "$GITHUB_ENV"
+        echo "FIP_SHA256=$FIP_SHA256" >> "$GITHUB_ENV"
+
+        # Re-read the FIP TOC and the LZMA header. The TOC size is the stored
+        # (compressed) size; only the LZMA header field is the decompressed
+        # size BL2 will load. It must match the source u-boot.bin and fit the
+        # BL33 window.
+        python3 - "$FIP_OUT" "$UBOOT_SIZE" "$BL33_BASE" "$BL33_LIMIT" "$BL33_MAX_SIZE" <<'PY'
+        import struct, sys
+        path = sys.argv[1]
+        source_size = int(sys.argv[2])
+        base = int(sys.argv[3], 0)
+        limit = int(sys.argv[4], 0)
+        max_size = int(sys.argv[5], 0)
+        blob = open(path, 'rb').read()
+        BL33 = bytes.fromhex('d6d0eea7fcead54b97829934f234b6e4')
+        if struct.unpack_from('<I', blob)[0] != 0xAA640001:
+            sys.exit('not a FIP image')
+        p, found = 16, None
+        while p + 40 <= len(blob):
+            u = blob[p:p + 16]
+            if u == b'\0' * 16:
+        break
+            off, ln = struct.unpack_from('<QQ', blob, p + 16)
+            if u == BL33:
+        found = (off, ln)
+            p += 40
+        if found is None:
+            sys.exit('no BL33 entry in FIP')
+        off, ln = found
+        props = blob[off]
+        lc = props % 9
+        tmp = props // 9
+        if lc <= 4 and tmp % 5 <= 4 and tmp // 5 <= 4:
+            raw = struct.unpack_from('<Q', blob, off + 5)[0]
+        else:
+            raw = ln
+        end = base + raw
+        print('FIP BL33: stored %d, decompressed %d, source %d, end 0x%x, limit 0x%x' %
+              (ln, raw, source_size, end, limit))
+        if raw != source_size:
+            sys.exit('decompressed nt-fw size %d != source u-boot.bin size %d' %
+                     (raw, source_size))
+        if raw > max_size:
+            sys.exit('decompressed nt-fw size %d exceeds BL33 window %d' %
+                     (raw, max_size))
+        if end > limit:
+            sys.exit('BL33 end 0x%x exceeds limit 0x%x' % (end, limit))
+        PY
+
         echo "status=success" >> "$GITHUB_OUTPUT"
 
 
@@ -325,12 +444,15 @@ jobs:
         echo "- Source: ${{ inputs.REPO_URL }} (branch: ${{ env.REPO_BRANCH }})" >> release.txt
         echo "- Build time: ${{ env.FILE_DATE }}" >> release.txt
         if [ "${{ steps.fip.outputs.status }}" = "success" ]; then
-          echo "- FIP: ${{ matrix.model }}-bl31-uboot.fip (BL31 + U-Boot merged)" >> release.txt
+          echo "- BL31: ${{ env.BL31_SOURCE }} (${{ env.BL31_SIZE }} bytes, sha256 ${{ env.BL31_SHA256 }})" >> release.txt
+          echo "- BL33: U-Boot ${{ env.UBOOT_SIZE }} bytes, window base ${{ env.BL33_BASE }} limit ${{ env.BL33_LIMIT }} size ${{ env.BL33_MAX_SIZE }}" >> release.txt
+          echo "- FIP: ${{ matrix.model }}-bl31-uboot.fip (${{ env.FIP_SIZE }} bytes, sha256 ${{ env.FIP_SHA256 }})" >> release.txt
+          echo "- Note: this FIP is unsigned and targets non-secure-boot parts. Secure-boot parts require the signed output from scripts/build-an758x-tfa.sh with the customer ROT key." >> release.txt
         fi
         echo "" >> release.txt
         echo "---" >> release.txt
         echo "" >> release.txt
-        echo "**AN758x SoC multi-board U-Boot build (W1700K / Nokia-XG-040G-MD / XG-040G-MF).**" >> release.txt
+        echo "**AN758x SoC multi-board U-Boot build (W1700K / Nokia-XG-040G-MD / AN4475-G2 / XG-040G-MF).**" >> release.txt
         echo "release_tag=${{ env.FILE_DATE }}-an758x-${{ matrix.model }}" >> "$GITHUB_OUTPUT"
         echo "status=success" >> "$GITHUB_OUTPUT"
 
