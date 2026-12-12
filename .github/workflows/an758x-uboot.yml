@@ -68,7 +68,7 @@ jobs:
       matrix:
         include:
           # --- AN7581 SoC boards ---
-          # 页面由 lib/lwip/httpd/pages/ 的 linker list 嵌入；所有板同一套（26 页，
+          # 页面由 lib/lwip/httpd/pages/ 的 linker list 嵌入；所有板同一套（32 页，
           # bl2 常驻，是否适用由设备运行期 GET /sysinfo 的 caps.bl2 决定）
           - model: w1700k
             defconfig: an7581_gemtek_w1700k_defconfig
@@ -76,21 +76,21 @@ jobs:
             needs_slot: false
             needs_chainloader: true
             needs_fip: false
-            webui_pages: 26
+            webui_pages: 32
           - model: nokia-xg-040g-md
             defconfig: an7581_nokia_xg-040g-md_defconfig
             artifact_name: u-boot-nokia-xg-040g-md.bin
             needs_slot: false
             needs_chainloader: false
             needs_fip: true
-            webui_pages: 26
+            webui_pages: 32
           - model: an4475-g2
             defconfig: an7581_fiberhome_an4475-g2_defconfig
             artifact_name: u-boot-an4475-g2.bin
             needs_slot: false
             needs_chainloader: false
             needs_fip: true
-            webui_pages: 26
+            webui_pages: 32
           # --- AN7583 SoC boards ---
           - model: xg040mf
             defconfig: an7583_nokia_xg-040g-mf_defconfig
@@ -98,7 +98,7 @@ jobs:
             needs_slot: false
             needs_chainloader: false
             needs_fip: true
-            webui_pages: 26
+            webui_pages: 32
 
     permissions:
       contents: write
@@ -402,10 +402,10 @@ jobs:
         while p + 40 <= len(blob):
             u = blob[p:p + 16]
             if u == b'\0' * 16:
-        break
+                break
             off, ln = struct.unpack_from('<QQ', blob, p + 16)
             if u == BL33:
-        found = (off, ln)
+                found = (off, ln)
             p += 40
         if found is None:
             sys.exit('no BL33 entry in FIP')
@@ -435,7 +435,7 @@ jobs:
 
     - name: Generate release notes
       id: tag
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: success() && steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && (matrix.needs_fip == false || steps.fip.outputs.status == 'success')
       run: |
         touch release.txt
         echo "- Commit: ${{ env.SOURCE_SHA }}" >> release.txt
@@ -457,7 +457,7 @@ jobs:
         echo "status=success" >> "$GITHUB_OUTPUT"
 
     - name: Publish to Private Repo Release
-      if: steps.tag.outputs.status == 'success' && !cancelled()
+      if: success() && steps.tag.outputs.status == 'success'
       env:
         GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.REPO_TOKEN }}
         RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
