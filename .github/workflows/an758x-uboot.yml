@@ -13,12 +13,13 @@
 #
 # Extended for AN7581 + AN7583 multi-board builds with FIP auto-merge:
 #   - w1700k / nokia-xg-040g-md / an4475-g2          (AN7581 SoC)
-#   - xg040mf                                        (AN7583 SoC)
+#   - xg040mf / hg5380a / hg5580a                    (AN7583 SoC)
 # w1700k uses chainloader/build-uboot-image.sh to package its image;
 # the other boards ship u-boot.bin / u-boot.img directly as the release
 # artifact.
-# Boards needing FIP (xg040mf, nokia-xg-040g-md) get BL31+U-Boot merged
-# via scripts/bl31-fetch.sh + scripts/fip-merge.sh (LZMA + fiptool create).
+# Boards needing FIP (xg040mf, hg5380a, hg5580a, nokia-xg-040g-md) get
+# BL31+U-Boot merged via scripts/bl31-fetch.sh + scripts/fip-merge.sh
+# (LZMA + fiptool create).
 #
 name: an758x-uboot
 
@@ -28,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       MODEL:
-        description: 'Model selection (w1700k, nokia-xg-040g-md, an4475-g2, xg040mf, or all)'
+        description: 'Model selection (w1700k, nokia-xg-040g-md, an4475-g2, xg040mf, hg5380a, hg5580a, or all)'
         required: true
         default: 'all'
         type: choice
@@ -38,6 +39,8 @@ on:
           - nokia-xg-040g-md
           - an4475-g2
           - xg040mf
+          - hg5380a
+          - hg5580a
       REPO_URL:
         description: 'Source repository'
         required: true
@@ -95,6 +98,20 @@ jobs:
           - model: xg040mf
             defconfig: an7583_nokia_xg-040g-mf_defconfig
             artifact_name: u-boot-xg040mf.bin
+            needs_slot: false
+            needs_chainloader: false
+            needs_fip: true
+            webui_pages: 32
+          - model: hg5380a
+            defconfig: an7583_fiberhome_hg5380a_defconfig
+            artifact_name: u-boot-hg5380a.bin
+            needs_slot: false
+            needs_chainloader: false
+            needs_fip: true
+            webui_pages: 32
+          - model: hg5580a
+            defconfig: an7583_fiberhome_hg5580a_defconfig
+            artifact_name: u-boot-hg5580a.bin
             needs_slot: false
             needs_chainloader: false
             needs_fip: true
